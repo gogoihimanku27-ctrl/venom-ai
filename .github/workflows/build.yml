@@ -1,0 +1,155 @@
+name: Build Venom APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/venom/ai
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.venom.ai'
+            compileSdk 34
+            defaultConfig { applicationId 'com.venom.ai'; minSdk 24; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <queries><intent><action android:name="android.intent.action.TTS_SERVICE"/></intent></queries>
+            <application android:label="Venom" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait" android:windowSoftInputMode="adjustResize">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/venom/ai/MainActivity.java <<'EOF'
+          package com.venom.ai;
+          import android.app.*;
+          import android.content.*;
+          import android.os.Bundle;
+          import android.speech.RecognizerIntent;
+          import android.speech.tts.TextToSpeech;
+          import android.widget.*;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+          import org.json.*;
+
+          public class MainActivity extends Activity {
+            TextView log; EditText input; ScrollView scroll; TextToSpeech tts;
+            SharedPreferences prefs; JSONArray history = new JSONArray();
+            String[] langs = {"as-IN", "hi-IN", "en-IN"}; int lang = 0; boolean busy = false;
+
+            public void onCreate(Bundle b) {
+              super.onCreate(b);
+              prefs = getSharedPreferences("venom", 0);
+              tts = new TextToSpeech(this, s -> {});
+              LinearLayout root = new LinearLayout(this); root.setOrientation(1); root.setPadding(24, 24, 24, 24);
+              Button key = new Button(this); key.setText("API Key"); key.setOnClickListener(v -> askKey());
+              log = new TextView(this); log.setTextSize(17); log.setText("Venom: Namaskar Boss!\n");
+              scroll = new ScrollView(this); scroll.addView(log);
+              input = new EditText(this); input.setHint("Likha, Boss...");
+              Button send = new Button(this); send.setText("Send"); send.setOnClickListener(v -> ask());
+              Button mic = new Button(this); mic.setText("Speak");
+              Button lb = new Button(this); lb.setText(langs[0]);
+              lb.setOnClickListener(v -> { lang = (lang + 1) % 3; lb.setText(langs[lang]); });
+              mic.setOnClickListener(v -> {
+                Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, langs[lang]);
+                try { startActivityForResult(i, 1); } catch (Exception e) { add("Voice input nai. Google app install/update kora."); }
+              });
+              LinearLayout row = new LinearLayout(this); row.addView(lb); row.addView(mic); row.addView(send);
+              root.addView(key); root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+              root.addView(input); root.addView(row);
+              setContentView(root);
+              if (prefs.getString("key", "").isEmpty()) askKey();
+            }
+
+            void askKey() {
+              EditText e = new EditText(this);
+              new AlertDialog.Builder(this).setTitle("Gemini API key").setView(e)
+                .setPositiveButton("Save", (d, w) -> prefs.edit().putString("key", e.getText().toString().trim()).apply()).show();
+            }
+
+            void add(String s) { log.append("\n" + s + "\n"); scroll.post(() -> scroll.fullScroll(130)); }
+
+            protected void onActivityResult(int req, int res, Intent data) {
+              if (req == 1 && res == RESULT_OK && data != null) {
+                input.setText(data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS).get(0)); ask();
+              }
+            }
+
+            void ask() {
+              String q = input.getText().toString().trim();
+              if (q.isEmpty() || busy) return;
+              busy = true; input.setText(""); add("Boss: " + q);
+              new Thread(() -> {
+                String answer = null, error = null;
+                try {
+                  JSONObject user = msg("user", q);
+                  JSONArray all = new JSONArray();
+                  for (int i = Math.max(0, history.length() - 10); i < history.length(); i++) all.put(history.get(i));
+                  all.put(user);
+                  String rules = "Your name is Venom, the user's assistant. Always call the user Boss. Reply in the language they use: Assamese, Hindi or English. Keep answers short, plain text. You cannot control the phone yet.";
+                  JSONObject body = new JSONObject().put("contents", all)
+                    .put("systemInstruction", new JSONObject().put("parts", new JSONArray().put(new JSONObject().put("text", rules))));
+                  HttpURLConnection c = (HttpURLConnection) new URL("https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent").openConnection();
+                  c.setRequestMethod("POST"); c.setDoOutput(true);
+                  c.setConnectTimeout(20000); c.setReadTimeout(60000);
+                  c.setRequestProperty("Content-Type", "application/json");
+                  c.setRequestProperty("x-goog-api-key", prefs.getString("key", ""));
+                  c.getOutputStream().write(body.toString().getBytes("UTF-8"));
+                  int code = c.getResponseCode();
+                  Scanner s = new Scanner(code < 300 ? c.getInputStream() : c.getErrorStream(), "UTF-8").useDelimiter("\\A");
+                  String text = s.hasNext() ? s.next() : "";
+                  if (code >= 300) throw new IOException(code + " " + text);
+                  JSONArray parts = new JSONObject(text).getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts");
+                  StringBuilder out = new StringBuilder();
+                  for (int i = 0; i < parts.length(); i++) out.append(parts.getJSONObject(i).optString("text"));
+                  answer = out.toString();
+                  history.put(user); history.put(msg("model", answer));
+                } catch (Exception e) { error = e.getMessage(); }
+                String a = answer, er = error;
+                runOnUiThread(() -> {
+                  busy = false;
+                  if (a == null) { add("Error: " + er); return; }
+                  add("Venom: " + a);
+                  String l = a.matches("(?s).*[\\u0900-\\u097F].*") ? "hi-IN" : a.matches("(?s).*[\\u0980-\\u09FF].*") ? "as-IN" : "en-IN";
+                  if (tts.setLanguage(Locale.forLanguageTag(l)) < 0) add("(Ei bhaxar voice phone-t nai: " + l + ")");
+                  else tts.speak(a, TextToSpeech.QUEUE_FLUSH, null, "v");
+                });
+              }).start();
+            }
+
+            JSONObject msg(String role, String text) throws JSONException {
+              return new JSONObject().put("role", role).put("parts", new JSONArray().put(new JSONObject().put("text", text)));
+            }
+
+            protected void onDestroy() { tts.shutdown(); super.onDestroy(); }
+          }
+          EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Venom-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
